@@ -1,5 +1,6 @@
 import os
 import threading
+import time
 
 import pytest
 
@@ -130,6 +131,71 @@ def test_history_time_travel(wal_path):
     h = kv2.history("config")
     assert [(e["op"], e["value"]) for e in h] == [("SET", "v3")]
     kv2.close()
+
+
+def test_crc_detects_corruption(wal_path):
+    """A flipped byte on disk must be detected and skipped, not served."""
+    kv = MiniKV(wal_path, capacity=10)
+    kv.set("k1", "alpha")
+    kv.set("k2", "beta")
+    kv.set("k3", "gamma")
+    kv.close()
+
+    # Corrupt one byte inside k2's record (past the CRC prefix).
+    data = bytearray(open(wal_path, "rb").read())
+    lines = bytes(data).split(b"\n")
+    pos = len(lines[0]) + 1 + 20  # 20 bytes into k2's line
+    data[pos] ^= 0xFF
+    open(wal_path, "wb").write(bytes(data))
+
+    kv2 = MiniKV(wal_path, capacity=10)
+    assert kv2.get("k1") == "alpha"
+    assert kv2.get("k3") == "gamma"  # records AFTER the bad one still load
+    with pytest.raises(KeyError):
+        kv2.get("k2")  # corrupt record is dropped, not silently served
+    kv2.close()
+
+
+def test_torn_tail_repaired_on_open(wal_path):
+    """A partial line from a crash mid-write must be truncated at open —
+    otherwise the NEXT write would glue onto it and be lost too."""
+    kv = MiniKV(wal_path, capacity=10)
+    kv.set("safe", 1)
+    kv.close()
+    with open(wal_path, "ab") as f:
+        f.write(b'deadbeef {"op": "SET", "key": "torn", "val')  # no newline
+
+    kv2 = MiniKV(wal_path, capacity=10)
+    assert kv2.get("safe") == 1
+    kv2.set("after", 2)  # must not get glued to the torn fragment
+    del kv2  # crash again
+    kv3 = MiniKV(wal_path, capacity=10)
+    assert kv3.get("safe") == 1
+    assert kv3.get("after") == 2
+    kv3.close()
+
+
+def test_point_in_time_get(wal_path):
+    kv = MiniKV(wal_path, capacity=10)
+    t0 = time.time()
+    time.sleep(0.01)
+    kv.set("k", "v1")
+    time.sleep(0.01)
+    t1 = time.time()
+    time.sleep(0.01)
+    kv.set("k", "v2")
+    time.sleep(0.01)
+    t2 = time.time()
+    time.sleep(0.01)
+    kv.delete("k")
+
+    with pytest.raises(KeyError):
+        kv.get_at("k", t0)  # didn't exist yet
+    assert kv.get_at("k", t1) == "v1"
+    assert kv.get_at("k", t2) == "v2"
+    with pytest.raises(KeyError):
+        kv.get_at("k", time.time())  # deleted "now"
+    kv.close()
 
 
 def test_concurrency_smoke(wal_path):

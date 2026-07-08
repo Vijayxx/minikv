@@ -32,9 +32,13 @@ app = FastAPI(title="minikv", lifespan=lifespan)
 
 
 @app.get("/key/{k}")
-def get_key(k: str):
+def get_key(k: str, at: float | None = None):
+    # ?at=<unix ts> = point-in-time read: the value as of that moment,
+    # reconstructed from the WAL (toydb-style time travel).
     try:
-        return {"key": k, "value": app.state.store.get(k)}
+        store = app.state.store
+        value = store.get_at(k, at) if at is not None else store.get(k)
+        return {"key": k, "value": value}
     except KeyError:
         raise HTTPException(status_code=404, detail="key not found")
 
