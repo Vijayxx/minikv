@@ -97,6 +97,41 @@ def test_compaction_shrinks_wal(wal_path):
     kv2.close()
 
 
+def test_history_time_travel(wal_path):
+    """The WAL doubles as an audit log: history() replays it for one key."""
+    kv = MiniKV(wal_path, capacity=10)
+    kv.set("config", "v1")
+    kv.set("config", "v2")
+    kv.delete("config")
+    kv.set("config", "v3")
+    kv.set("other", "noise")  # must not appear in config's history
+
+    h = kv.history("config")
+    assert [(e["op"], e["value"]) for e in h] == [
+        ("SET", "v1"),
+        ("SET", "v2"),
+        ("DELETE", None),
+        ("SET", "v3"),
+    ]
+    # Timestamps are monotonically non-decreasing (same-clock writes).
+    ts = [e["ts"] for e in h]
+    assert ts == sorted(ts)
+
+    assert kv.history("never-written") == []
+
+    # History survives a crash — it lives in the WAL, not in memory.
+    del kv
+    kv2 = MiniKV(wal_path, capacity=10)
+    assert len(kv2.history("config")) == 4
+
+    # The documented tradeoff: compaction reclaims disk by discarding
+    # history — only the live version remains afterward.
+    kv2.compact()
+    h = kv2.history("config")
+    assert [(e["op"], e["value"]) for e in h] == [("SET", "v3")]
+    kv2.close()
+
+
 def test_concurrency_smoke(wal_path):
     """Hammer the store from several threads; the coarse lock should make
     every individual operation atomic: no exceptions, no lost writes."""

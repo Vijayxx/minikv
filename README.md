@@ -56,6 +56,15 @@ lock-free read path) would add real complexity to speed up a store whose
 latency is dominated by `fsync` anyway. Simple and correct beats clever
 here; the upgrade path exists if profiling ever demands it.
 
+**Time-travel history for free.** `GET /key/{k}/history` returns every
+recorded version of a key — old values, deletes, timestamps. There is no
+separate versioning system: the WAL, which exists purely for crash
+recovery, is *already* a complete ordered audit trail of every acknowledged
+write, so history is just replay filtered to one key. The honest tradeoff:
+`compact()` reclaims disk by discarding exactly this history, so history
+only reaches back to the last compaction — retention and compaction are
+fundamentally in tension (Redis AOF rewrite makes the same trade).
+
 ## What I'd add with more time
 
 - **Replication** across nodes (the WAL is a natural replication stream).
@@ -79,7 +88,7 @@ MINIKV_WAL_PATH=./minikv.log MINIKV_CAPACITY=1000 uvicorn minikv.api:app
 ```
 
 Endpoints: `GET/PUT/DELETE /key/{k}` (PUT body: `{"value": ...}`),
-`GET /keys`, `GET /stats`.
+`GET /key/{k}/history`, `GET /keys`, `GET /stats`.
 
 ## Crash recovery demo
 

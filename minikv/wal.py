@@ -7,6 +7,7 @@ exactly the state that was acknowledged to callers.
 
 import json
 import os
+import time
 
 
 class WriteAheadLog:
@@ -31,7 +32,10 @@ class WriteAheadLog:
     def append(self, op, key, value=None):
         """Durably record one operation. Returns only after the record
         is on disk."""
-        record = {"op": op, "key": key}
+        # The timestamp isn't needed for recovery (line order alone defines
+        # replay order) — it exists so the log doubles as an audit trail,
+        # which is what makes per-key history queries possible for free.
+        record = {"op": op, "key": key, "ts": time.time()}
         if op == "SET":
             record["value"] = value
         self._file.write(json.dumps(record) + "\n")
@@ -45,7 +49,7 @@ class WriteAheadLog:
         os.fsync(self._file.fileno())
 
     def replay(self):
-        """Yield (op, key, value) tuples in the order they were logged.
+        """Yield (op, key, value, ts) tuples in the order they were logged.
 
         A generator so recovery streams the file instead of loading it all
         into memory — the log can be much larger than the live dataset
@@ -65,7 +69,9 @@ class WriteAheadLog:
                     # fsync-acknowledged, so dropping it is correct — the
                     # caller was never told this write succeeded.
                     continue
-                yield record["op"], record["key"], record.get("value")
+                # .get("ts") keeps logs written before timestamps existed
+                # replayable — format changes must stay backward-readable.
+                yield record["op"], record["key"], record.get("value"), record.get("ts")
 
     def compact(self, snapshot):
         """Rewrite the log as the minimal set of SETs for `snapshot`.
@@ -82,8 +88,14 @@ class WriteAheadLog:
         """
         tmp_path = self.path + ".compact.tmp"
         with open(tmp_path, "w", encoding="utf-8") as tmp:
+            # Compacted records get the compaction time as their ts: the
+            # original write times are part of the history compaction
+            # deliberately discards, and pretending otherwise would lie.
+            now = time.time()
             for key, value in snapshot.items():
-                tmp.write(json.dumps({"op": "SET", "key": key, "value": value}) + "\n")
+                tmp.write(
+                    json.dumps({"op": "SET", "key": key, "value": value, "ts": now}) + "\n"
+                )
             # fsync the temp file BEFORE the rename: os.replace only makes
             # the name swap atomic, it doesn't guarantee the new file's
             # contents hit disk. Renaming an un-synced file could atomically

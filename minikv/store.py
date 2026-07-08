@@ -33,7 +33,7 @@ class MiniKV:
         order necessarily reproduces the last acknowledged state, because
         every acknowledged mutation was fsync'd there first.
         """
-        for op, key, value in self._wal.replay():
+        for op, key, value, _ts in self._wal.replay():
             if op == "SET":
                 self._data[key] = value
                 self._lru.touch(key)
@@ -92,6 +92,29 @@ class MiniKV:
             self._wal.append("DELETE", key)
             del self._data[key]
             self._lru.remove(key)
+
+    def history(self, key):
+        """Time-travel: every recorded version of `key`, oldest first, as
+        [{"ts": ..., "op": "SET"|"DELETE", "value": ...}, ...].
+
+        This costs nothing extra to maintain: the WAL — which exists purely
+        for crash recovery — is already a complete, ordered audit trail of
+        every acknowledged write. History is just replay filtered to one
+        key. The flip side: compact() trades history for disk space, so
+        history only reaches back to the last compaction. That's the same
+        tradeoff Redis AOF rewrite makes, and it's deliberate — retention
+        and compaction are fundamentally in tension.
+
+        O(size of WAL), not O(versions of this key) — acceptable for an
+        audit/debug endpoint, and fixing it would mean a per-key index the
+        read/write paths would have to maintain.
+        """
+        with self._lock:  # lock so compact() can't swap the file mid-read
+            return [
+                {"ts": ts, "op": op, "value": value}
+                for op, k, value, ts in self._wal.replay()
+                if k == key
+            ]
 
     def keys(self):
         with self._lock:

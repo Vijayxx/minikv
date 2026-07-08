@@ -39,6 +39,14 @@ def get_key(k: str):
         raise HTTPException(status_code=404, detail="key not found")
 
 
+@app.get("/key/{k}/history")
+def key_history(k: str):
+    history = app.state.store.history(k)
+    if not history:
+        raise HTTPException(status_code=404, detail="no recorded history for key")
+    return {"key": k, "history": history}
+
+
 @app.put("/key/{k}")
 def put_key(k: str, body: ValueBody):
     app.state.store.set(k, body.value)
