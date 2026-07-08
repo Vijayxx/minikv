@@ -1,5 +1,17 @@
-"""MiniKV: the store itself. Glues WAL (durability) + dict (fast reads)
-+ LRUTracker (bounded memory) behind one lock."""
+"""MiniKV: a Bitcask-model store. The log file IS the database.
+
+Memory holds only an index (key -> byte offset of the latest record) plus
+an LRU-bounded cache of hot values. Values live in the append-only log
+and are read back with one seek. Consequences worth saying out loud:
+
+- Data size is bounded by DISK, not RAM — the index is the only thing
+  that must fit in memory (Bitcask's one real requirement).
+- Cache eviction is no longer data loss: an evicted value is still on
+  disk and reloads transparently on the next get(). `capacity` bounds
+  the cache, not the store.
+- Startup rebuilds only the index, not the values, so recovery is fast
+  and gets faster still with a hint file (see wal.write_hint).
+"""
 
 import threading
 
@@ -8,56 +20,70 @@ from .wal import WriteAheadLog
 
 
 class MiniKV:
-    """Durable, capacity-bounded key-value store.
+    """Durable key-value store: WAL data file + in-memory keydir +
+    LRU-bounded value cache.
 
     One coarse lock guards state mutation. Deliberate: at this scope a
     single lock is trivially correct (no lock ordering, no races between
-    WAL/dict/LRU which must mutate together atomically). The slow part —
-    fsync — happens OUTSIDE the lock via the WAL's group commit, so the
-    lock protects only cheap in-memory work and writers don't serialize
-    on the disk.
+    WAL/keydir/cache which must mutate together atomically). The slow
+    part — fsync — happens OUTSIDE the lock via the WAL's group commit,
+    so writers don't serialize on the disk.
     """
 
     def __init__(self, wal_path, capacity=1000, full_fsync=False):
         self._wal = WriteAheadLog(wal_path, full_fsync=full_fsync)
-        self._lru = LRUTracker(capacity)
-        self._data = {}
+        self._lru = LRUTracker(capacity)  # tracks CACHED keys only
+        self._keydir = {}  # key -> byte offset of its latest SET record
+        self._cache = {}  # hot values; bounded by the LRU tracker
         self._lock = threading.Lock()
         # Rebuild state BEFORE the constructor returns, so no caller can
         # ever observe a store that exists but hasn't recovered.
         self._recover()
 
     def _recover(self):
-        """Replay the WAL to rebuild in-memory state after a restart/crash.
+        """Rebuild the index after a restart/crash.
 
-        The WAL is the single source of truth: applying its operations in
-        order necessarily reproduces the last acknowledged state, because
-        every acknowledged mutation was fsync'd there first.
+        Fast path: load the hint file (an index snapshot) and replay only
+        the log tail written after it. Fallback: full replay. Either way
+        the log is the single source of truth — the hint is just a
+        cached prefix of what replay would compute.
+
+        Only offsets are rebuilt; values stay on disk and load lazily on
+        first read. Startup cost is O(index), not O(data).
         """
-        for op, key, value, _ts in self._wal.replay():
+        start = 0
+        hint = self._wal.load_hint()
+        if hint is not None:
+            self._keydir, start = hint
+        for op, key, _value, _ts, offset in self._wal.replay(start):
             if op == "SET":
-                self._data[key] = value
-                self._lru.touch(key)
+                self._keydir[key] = offset
             elif op == "DELETE":
-                self._data.pop(key, None)
-                self._lru.remove(key)
-        # If the store was restarted with a smaller capacity than the log
-        # was written under, replay can leave us over capacity. Drain the
-        # excess now (LRU order), logging each eviction so the WAL and
-        # memory stay in agreement.
+                self._keydir.pop(key, None)
+
+    def _cache_put(self, key, value):
+        """Insert into the value cache, evicting LRU entries over
+        capacity. Eviction only drops the cached COPY — the value is
+        still on disk and reloadable, so no WAL record is needed (this
+        is what made the old design a cache and this one a database)."""
+        self._cache[key] = value
+        self._lru.touch(key)
         while (evicted := self._lru.evict_if_needed()) is not None:
-            self._wal.append("DELETE", evicted)
-            del self._data[evicted]
+            self._cache.pop(evicted, None)
 
     def get(self, key):
         """Return the value for `key`; raises KeyError if absent.
 
-        A read still takes the lock: it mutates LRU recency, and an
-        unlocked read could also see a torn set() (dict updated, LRU not).
+        Cache hit: pure memory. Miss: one disk seek to the offset the
+        keydir remembers, then the value is cached for next time.
         """
         with self._lock:
-            value = self._data[key]
-            self._lru.touch(key)
+            offset = self._keydir[key]  # KeyError here == key absent
+            if key in self._cache:
+                self._lru.touch(key)
+                return self._cache[key]
+            _op, _k, value, _ts = self._wal.read_at(offset)
+            self._cache_put(key, value)
             return value
 
     def get_at(self, key, at):
@@ -71,7 +97,7 @@ class MiniKV:
         """
         with self._lock:
             exists, value = False, None
-            for op, k, v, ts in self._wal.replay():
+            for op, k, v, ts, _offset in self._wal.replay():
                 if k != key or ts is None or ts > at:
                     continue
                 exists, value = op == "SET", v
@@ -87,19 +113,13 @@ class MiniKV:
         #    Updating memory first would invert that: an acknowledged-
         #    looking write that a crash erases.
         with self._lock:
-            _, end = self._wal.write("SET", key, value)
-            # 2) Now memory can catch up to the log.
-            self._data[key] = value
-            # 3) Recency: this key is now most-recently-used.
-            self._lru.touch(key)
-            # 4) Evict if over capacity — and log the eviction as a
-            #    DELETE. Without that WAL record, a crash-and-replay
-            #    would resurrect the evicted key.
-            evicted = self._lru.evict_if_needed()
-            if evicted is not None:
-                _, end = self._wal.write("DELETE", evicted)
-                del self._data[evicted]
-        # 5) fsync AFTER releasing the lock: this is what lets N threads
+            offset, end = self._wal.write("SET", key, value)
+            # 2) The index learns where the latest version lives...
+            self._keydir[key] = offset
+            # 3) ...and the cache keeps the hot copy (evicting LRU
+            #    entries if the cache is full — cache-only, no data loss).
+            self._cache_put(key, value)
+        # 4) fsync AFTER releasing the lock: this is what lets N threads
         #    share one disk flush (group commit) instead of queuing their
         #    fsyncs behind the lock. The caller still never gets an ack
         #    before durability — set() doesn't return until sync() does.
@@ -111,11 +131,14 @@ class MiniKV:
     def delete(self, key):
         """Delete `key`; raises KeyError if absent."""
         with self._lock:
-            if key not in self._data:
+            if key not in self._keydir:
                 raise KeyError(key)
-            # Same ordering rule as set(): log before memory.
+            # Same ordering rule as set(): log before memory. The DELETE
+            # record is a tombstone — replay needs it to know the key's
+            # earlier SETs no longer count.
             _, end = self._wal.write("DELETE", key)
-            del self._data[key]
+            del self._keydir[key]
+            self._cache.pop(key, None)
             self._lru.remove(key)
         self._wal.sync(end)  # group commit, same as set()
 
@@ -134,29 +157,36 @@ class MiniKV:
         with self._lock:  # lock so compact() can't swap the file mid-read
             return [
                 {"ts": ts, "op": op, "value": value}
-                for op, k, value, ts in self._wal.replay()
+                for op, k, value, ts, _offset in self._wal.replay()
                 if k == key
             ]
 
     def keys(self):
         with self._lock:
-            return list(self._data)  # copy: callers can't mutate our dict
+            return list(self._keydir)  # copy: callers can't mutate ours
 
     def __len__(self):
         with self._lock:
-            return len(self._data)
+            return len(self._keydir)
 
     @property
     def capacity(self):
+        """Cache capacity — bounds hot values in RAM, not total data."""
         return self._lru.capacity
 
+    @property
+    def cache_size(self):
+        return len(self._lru)
+
     def compact(self):
-        """Shrink the WAL to just the live state. Holds the lock for the
-        whole rewrite so the snapshot can't drift while it's being
-        written — acceptable pause at this scale."""
+        """Garbage-collect the log down to live records only. Holds the
+        lock for the whole rewrite so the index can't drift while it's
+        being copied — acceptable pause at this scale."""
         with self._lock:
-            self._wal.compact(self._data)
+            self._keydir = self._wal.compact(self._keydir)
 
     def close(self):
         with self._lock:
-            self._wal.close()
+            # Passing the keydir lets the WAL leave a hint file, so the
+            # next startup skips (nearly all of) replay.
+            self._wal.close(keydir=self._keydir)

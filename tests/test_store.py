@@ -33,21 +33,18 @@ def test_set_get_delete(wal_path):
     kv.close()
 
 
-def test_lru_eviction(wal_path):
+def test_cache_eviction_never_loses_data(wal_path):
+    """Bitcask semantics: capacity bounds the CACHE, not the data. Keys
+    pushed out of the cache reload transparently from disk."""
     kv = MiniKV(wal_path, capacity=3)
-    kv.set("a", 1)
-    kv.set("b", 2)
-    kv.set("c", 3)
-    # Touch "a" so it becomes most-recently-used; "b" is now the LRU.
-    assert kv.get("a") == 1
-    kv.set("d", 4)  # over capacity -> evicts exactly one key, the LRU
+    for i in range(10):  # 10 keys through a 3-slot cache
+        kv.set(f"k{i}", i)
 
-    assert len(kv) == 3
-    with pytest.raises(KeyError):
-        kv.get("b")  # the LRU key got evicted...
-    assert kv.get("a") == 1  # ...and the recently-read key survived
-    assert kv.get("c") == 3
-    assert kv.get("d") == 4
+    assert kv.cache_size <= 3  # RAM stays bounded...
+    assert len(kv) == 10  # ...but nothing was lost
+    for i in range(10):  # cache-miss reads come back from disk
+        assert kv.get(f"k{i}") == i
+    assert kv.cache_size <= 3  # reads refill the cache, still bounded
     kv.close()
 
 
@@ -147,6 +144,11 @@ def test_crc_detects_corruption(wal_path):
     pos = len(lines[0]) + 1 + 20  # 20 bytes into k2's line
     data[pos] ^= 0xFF
     open(wal_path, "wb").write(bytes(data))
+    # Drop the hint so recovery takes the full-replay path, where CRC
+    # validation lives. (With a hint, the corruption surfaces later as a
+    # loud ValueError on first read of the bad record — also acceptable,
+    # but a different path.)
+    os.remove(wal_path + ".hint")
 
     kv2 = MiniKV(wal_path, capacity=10)
     assert kv2.get("k1") == "alpha"
@@ -198,11 +200,38 @@ def test_point_in_time_get(wal_path):
     kv.close()
 
 
+def test_hint_file_fast_startup(wal_path):
+    """A clean close leaves an index snapshot (hint); recovery seeds from
+    it and replays only the WAL tail written after it."""
+    kv = MiniKV(wal_path, capacity=10)
+    for i in range(5):
+        kv.set(f"k{i}", i)
+    kv.close()
+    assert os.path.exists(wal_path + ".hint")
+
+    # Reopen (hint covers everything), write more, then crash uncleanly:
+    # recovery must combine the stale hint + the tail replay.
+    kv2 = MiniKV(wal_path, capacity=10)
+    assert kv2.get("k0") == 0
+    kv2.set("after-hint", "tail")
+    kv2.delete("k1")
+    del kv2  # crash — hint on disk is now stale
+
+    kv3 = MiniKV(wal_path, capacity=10)
+    assert kv3.get("after-hint") == "tail"  # tail replay applied
+    assert kv3.get("k4") == 4  # hint prefix applied
+    with pytest.raises(KeyError):
+        kv3.get("k1")  # tombstone in the tail beats the hint
+    assert len(kv3) == 5
+    kv3.close()
+
+
 def test_concurrency_smoke(wal_path):
     """Hammer the store from several threads; the coarse lock should make
-    every individual operation atomic: no exceptions, no lost writes."""
+    every individual operation atomic: no exceptions, no lost writes.
+    Small cache forces concurrent disk reads through the Bitcask path."""
     n_threads, n_ops = 8, 50
-    kv = MiniKV(wal_path, capacity=n_threads * n_ops + 1)
+    kv = MiniKV(wal_path, capacity=32)
     errors = []
 
     def worker(tid):

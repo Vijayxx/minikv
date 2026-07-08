@@ -5,9 +5,11 @@ __pycache__/
 .pytest_cache/
 *.egg-info/
 
-# minikv WAL files
+# minikv WAL + hint files
 *.log
 *.log.compact.tmp
+*.hint
+*.hint.tmp
 
 # OS
 .DS_Store

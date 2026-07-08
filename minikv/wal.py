@@ -82,6 +82,10 @@ class WriteAheadLog:
         self._synced = self._written  # pre-existing bytes: nothing pending
         self._buf_lock = threading.Lock()  # guards _file.write + _written
         self._sync_lock = threading.Lock()  # serializes fsync (group commit)
+        # Bitcask read path: a dedicated read handle for value lookups by
+        # offset, opened lazily and re-opened after compaction swaps files.
+        self._reader = None
+        self._read_lock = threading.Lock()  # seek+readline must be atomic
 
     def _fsync(self, fd):
         if self._full_fsync:
@@ -159,8 +163,13 @@ class WriteAheadLog:
         file — replay, other handles — see everything written so far."""
         self._file.flush()
 
-    def replay(self):
-        """Yield (op, key, value, ts) tuples in logged order.
+    def replay(self, from_offset=0):
+        """Yield (op, key, value, ts, offset) tuples in logged order.
+
+        Yields each record's byte offset because the store's index maps
+        keys to offsets (Bitcask model) — replay is how the index learns
+        where values live. `from_offset` lets recovery skip the prefix a
+        hint file already covers and replay only the tail.
 
         A generator so recovery streams the file instead of loading it
         into memory. Invalid records (CRC mismatch) are skipped with a
@@ -171,17 +180,84 @@ class WriteAheadLog:
             return
         self.flush()
         with open(self.path, "rb") as f:
+            f.seek(from_offset)
+            offset = from_offset
             for line in f:
+                record_offset = offset
+                offset += len(line)
                 if not line.endswith(b"\n"):
                     break  # unsynced tail of a live file; never acked
                 parsed = parse_line(line)
                 if parsed is None:
                     log.warning("skipping corrupt WAL record in %s", self.path)
                     continue
-                yield parsed
+                yield parsed + (record_offset,)
 
-    def compact(self, snapshot):
-        """Rewrite the log as the minimal set of SETs for `snapshot`.
+    def read_at(self, offset):
+        """Read the single record at `offset` -> (op, key, value, ts).
+
+        This is the Bitcask read path: the store keeps only offsets in
+        memory and calls this on a cache miss. One seek + one line read —
+        O(1) in the size of the log.
+        """
+        self.flush()  # the record may still sit in our userspace buffer
+        with self._read_lock:  # seek and readline must not interleave
+            if self._reader is None:
+                self._reader = open(self.path, "rb")
+            self._reader.seek(offset)
+            line = self._reader.readline()
+        parsed = parse_line(line)
+        if parsed is None:
+            # A live record failing its CRC is real data loss, not a
+            # skippable anomaly — surface it loudly.
+            raise ValueError(f"corrupt WAL record at offset {offset}")
+        return parsed
+
+    @property
+    def hint_path(self):
+        return self.path + ".hint"
+
+    def write_hint(self, keydir):
+        """Persist a snapshot of the index: {log_size, keydir}.
+
+        The hint file is caskdb's trick for fast startup: instead of
+        re-parsing the whole log to rebuild the index, load the snapshot
+        and replay only the log tail written after it. It is purely an
+        optimization — if it's missing, stale, or corrupt, recovery
+        falls back to a full replay and loses nothing.
+        """
+        with self._buf_lock:
+            log_size = self._written
+        tmp = self.hint_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"log_size": log_size, "keydir": keydir}, f)
+        os.replace(tmp, self.hint_path)  # atomic: never a half-written hint
+
+    def load_hint(self):
+        """Return (keydir, log_size) if a usable hint exists, else None."""
+        try:
+            with open(self.hint_path, "r", encoding="utf-8") as f:
+                hint = json.load(f)
+        except (FileNotFoundError, ValueError):
+            return None
+        # A hint claiming to cover more log than exists is from a previous
+        # life of the file (e.g. written just before a compaction swapped
+        # it). Trusting it would point the index at wrong offsets.
+        # ponytail: equal-size collision after compact+append is theoretically
+        # possible; a generation counter in both files would close it.
+        if hint["log_size"] > os.path.getsize(self.path):
+            return None
+        return hint["keydir"], hint["log_size"]
+
+    def compact(self, keydir):
+        """Garbage-collect the log: keep only each live key's latest
+        record. Returns the new keydir (offsets change when dead records
+        between live ones disappear).
+
+        In the Bitcask model compaction never touches values in memory:
+        it streams each live record's raw bytes from the old file to the
+        new one, guided by the index. Copying raw lines also preserves
+        original timestamps and CRCs — the surviving history stays honest.
 
         Crash safety: write a temp file, fsync it, then os.replace() it
         over the old log. The rename is atomic, so at every instant the
@@ -193,21 +269,44 @@ class WriteAheadLog:
         # just-finished write can't fsync a file descriptor we're about
         # to close mid-swap.
         with self._sync_lock:
+            self._file.flush()
             tmp_path = self.path + ".compact.tmp"
-            with open(tmp_path, "wb") as tmp:
-                for key, value in snapshot.items():
-                    tmp.write(encode_record("SET", key, value))
+            new_keydir = {}
+            pos = 0
+            with open(self.path, "rb") as old, open(tmp_path, "wb") as tmp:
+                for key, offset in keydir.items():
+                    old.seek(offset)
+                    line = old.readline()
+                    new_keydir[key] = pos
+                    tmp.write(line)
+                    pos += len(line)
                 tmp.flush()
                 self._fsync(tmp.fileno())
             self._file.close()
             os.replace(tmp_path, self.path)
             self._file = open(self.path, "ab")
             with self._buf_lock:
-                self._written = os.path.getsize(self.path)
-                self._synced = self._written
+                self._written = pos
+                self._synced = pos
+            with self._read_lock:
+                if self._reader is not None:
+                    # Still points at the replaced (unlinked) inode; new
+                    # offsets would silently read old data through it.
+                    self._reader.close()
+                    self._reader = None
+            self.write_hint(new_keydir)
+        return new_keydir
 
-    def close(self):
+    def close(self, keydir=None):
         with self._sync_lock:
             self._file.flush()
             self._fsync(self._file.fileno())
             self._file.close()
+            with self._read_lock:
+                if self._reader is not None:
+                    self._reader.close()
+                    self._reader = None
+        if keydir is not None:
+            # A clean shutdown leaves a fresh hint so the next startup
+            # replays (nearly) nothing.
+            self.write_hint(keydir)

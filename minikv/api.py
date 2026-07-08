@@ -73,4 +73,9 @@ def list_keys():
 
 @app.get("/stats")
 def stats():
-    return {"size": len(app.state.store), "capacity": app.state.store.capacity}
+    store = app.state.store
+    return {
+        "keys": len(store),  # total live keys (disk-bounded, Bitcask model)
+        "cache_size": store.cache_size,  # hot values currently in RAM
+        "cache_capacity": store.capacity,
+    }
