@@ -1,0 +1,13 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+*.egg-info/
+
+# minikv WAL files
+*.log
+*.log.compact.tmp
+
+# OS
+.DS_Store
